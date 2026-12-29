@@ -6,6 +6,7 @@ export interface Call {
   method: string; // Telegram method, or "gemini:<op>"
   url: string;
   body: unknown;
+  apiKey?: string | null;
 }
 
 type Responder = (call: Call) => Response | Promise<Response>;
@@ -59,7 +60,7 @@ export function createFakes() {
     } else if (body instanceof FormData) {
       body = Object.fromEntries([...body.entries()].map(([k, v]) => [k, typeof v === 'string' ? v : `<file:${(v as File).name}>`]));
     }
-    const call = { method, url, body };
+    const call = { method, url, body, apiKey: new Headers(init?.headers).get('x-goog-api-key') };
     calls.push(call);
     const queued = overrides.get(method);
     const responder = queued?.length ? queued.shift()! : defaults[method];

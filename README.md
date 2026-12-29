@@ -69,6 +69,11 @@ OWNER_TELEGRAM_USER_ID=<from step 3>
 GEMINI_API_KEY=<from AI Studio>
 ```
 
+`GEMINI_API_KEY_BACKUP` is optional: when the first key is out of quota, the bot
+tries the main model on this one before the fallback model. Gemini limits apply
+per project, so a second key in the same project adds nothing. Check Google's API
+terms on usage limits before you use one.
+
 Write one `KEY=value` per line, with no spaces around `=`. The script sources
 this file in the shell, so stray spaces break it. On a machine without a
 browser login, also set `CLOUDFLARE_API_TOKEN`: start from the "Edit Cloudflare

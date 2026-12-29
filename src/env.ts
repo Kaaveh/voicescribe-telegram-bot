@@ -13,6 +13,7 @@ export interface Env {
   TELEGRAM_BOT_TOKEN: string;
   OWNER_TELEGRAM_USER_ID: string;
   GEMINI_API_KEY: string;
+  GEMINI_API_KEY_BACKUP?: string; // optional
   WEBHOOK_SECRET_TOKEN: string;
   WEBHOOK_PATH_SEGMENT: string;
 

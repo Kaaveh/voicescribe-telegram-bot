@@ -6,7 +6,7 @@ import { audioKey, createStorage } from '../../src/adapters/storage';
 import { handleBatch } from '../../src/consumer';
 import { MESSAGE_LIMIT } from '../../src/core/format';
 import { DOCUMENT_POINTER, PLACEHOLDER, RAW_MARKER } from '../../src/core/messages';
-import type { QueueJob } from '../../src/env';
+import type { Env, QueueJob } from '../../src/env';
 import { createFakes, geminiErr, geminiOut, tgErr } from '../helpers/fakes';
 
 const OWNER = Number(env.OWNER_TELEGRAM_USER_ID);
@@ -34,10 +34,10 @@ async function seedJob(over: { fileSize?: number | null; placeholder?: number | 
   return id;
 }
 
-async function run(fakes: ReturnType<typeof createFakes>, jobId: string, attempts = 1) {
+async function run(fakes: ReturnType<typeof createFakes>, jobId: string, attempts = 1, bindings: Env = env) {
   const batch = createMessageBatch<QueueJob>('voicescribe-jobs', [{ id: `msg-${jobId}`, timestamp: new Date(), attempts, body: { jobId } }]);
   const ctx = createExecutionContext();
-  await handleBatch(batch, env, fakes.deps);
+  await handleBatch(batch, bindings, fakes.deps);
   return getQueueResult(batch, ctx);
 }
 
@@ -151,6 +151,42 @@ describe('queue consumer', () => {
     expect(notice).toContain('کد پیگیری');
     expect(notice).toContain(id);
     expect(await jobs.get(id)).toMatchObject({ status: 'failed', error_code: 'GEMINI_UNAVAILABLE' });
+  });
+
+  describe('backup API key', () => {
+    const modelsAndKeys = (f: ReturnType<typeof createFakes>) =>
+      f.callsTo('gemini:generate').map((c) => [c.url.match(/models\/([^:]+)/)![1], c.apiKey]);
+    const withBackup = { ...env, GEMINI_API_KEY_BACKUP: 'backup-key' };
+    const quota = [['gemini-3.5-flash', 'test-gemini-key'], ['gemini-3.5-flash', 'test-gemini-key'], ['gemini-3.5-flash', 'test-gemini-key']];
+
+    it('out of quota: the main model runs on the backup key, with its own upload', async () => {
+      const f = createFakes();
+      const id = await seedJob();
+      for (let i = 0; i < 3; i++) f.respond('gemini:generate', () => geminiErr(429));
+      await run(f, id, 1, withBackup);
+      expect(modelsAndKeys(f)).toEqual([...quota, ['gemini-3.5-flash', 'backup-key']]);
+      expect(f.callsTo('gemini:start').map((c) => c.apiKey)).toEqual(['test-gemini-key', 'backup-key']);
+      expect(f.callsTo('gemini:delete')).toHaveLength(2);
+      expect(await jobs.get(id)).toMatchObject({ status: 'delivered', asr_provider: 'gemini-single:gemini-3.5-flash' });
+    });
+
+    it('a rejected backup key still leaves the fallback model', async () => {
+      const f = createFakes();
+      const id = await seedJob();
+      for (let i = 0; i < 3; i++) f.respond('gemini:generate', () => geminiErr(429));
+      f.respond('gemini:generate', () => geminiErr(403));
+      await run(f, id, 1, withBackup);
+      expect(modelsAndKeys(f)).toEqual([...quota, ['gemini-3.5-flash', 'backup-key'], ['gemini-3.5-flash-lite', 'test-gemini-key']]);
+      expect((await jobs.get(id))?.status).toBe('delivered');
+    });
+
+    it('overload (503) is not a quota problem: the backup key is left alone', async () => {
+      const f = createFakes();
+      const id = await seedJob();
+      for (let i = 0; i < 3; i++) f.respond('gemini:generate', () => geminiErr(503));
+      await run(f, id, 1, withBackup);
+      expect(f.callsTo('gemini:generate').map((c) => c.apiKey)).not.toContain('backup-key');
+    });
   });
 
   it('AC-009: a long transcript goes out as a .md document and the placeholder points to it', async () => {

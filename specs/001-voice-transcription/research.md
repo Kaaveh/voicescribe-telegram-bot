@@ -2,6 +2,24 @@
 
 **Status:** decided without a bake-off (PRD §13 decision 12, 2026-10-15).
 
+## Update 2026-12-29: prompt v2, backup key (issue #4)
+
+The model and fallback are unchanged. The prompt is now
+`prompts/transcribe-fa.v2.md`: spoken Persian stays spoken, and English words
+default to Latin script.
+
+- **`gemini-transcribe-1` was tested and rejected as the only step.** It is fast
+  (3–6 s), but on 4 real Persian notes it wrote no English words in Latin
+  script, against 42 for the current setup. A synthetic clip had looked fine.
+- **Prompt v2** on 5 real notes: Latin-script words went from 38 to 47 across
+  three Persian notes, with fewer formal rewrites. One term was misheard
+  ("poll option" for "pull request"). There is still no golden suite.
+- **Quota:** the free tier allowed 20 requests per day per project on the main
+  model, retries included. On 429, `GEMINI_API_KEY_BACKUP` (optional) is tried
+  before the fallback model.
+- **Open:** a lower thinking level to cut latency. Untested, because the model
+  returned 503 on the day.
+
 ## Decision
 
 - **Pipeline:** Gemini single-stage. One call takes the audio plus

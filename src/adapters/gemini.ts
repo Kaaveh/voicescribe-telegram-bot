@@ -21,6 +21,8 @@ export class TranscriptionError extends Error {
 
 export interface GeminiConfig {
   apiKey: string;
+  /** Optional second key, tried when `apiKey` is out of quota (429). */
+  backupApiKey?: string;
   model: string;
   fallbackModel?: string;
   prompt: string;
@@ -154,7 +156,8 @@ export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 's
   return {
     /**
      * Retries the primary model per FR-028; if it is still overloaded
-     * (429/5xx), tries the fallback model once (plan.md §2).
+     * (429/5xx), tries the fallback model once (plan.md §2). Out of quota
+     * (429) with a backup key set: the primary model on that key comes first.
      */
     async transcribe(audio: ArrayBuffer, mimeType: string, correlationId: string): Promise<TranscriptionResult> {
       const t0 = deps.now();
@@ -167,6 +170,17 @@ export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 's
           out = await generate(model, file, GENERATE_POLICY);
         } catch (e) {
           const overloaded = e instanceof HttpError && e.retryable;
+          if (overloaded && e.status === 429 && config.backupApiKey) {
+            deps.log('gemini_backup_key', { correlation_id: correlationId, model });
+            try {
+              // Uploaded files belong to the key's project, so this uploads again.
+              const backup = createGemini({ ...config, apiKey: config.backupApiKey, backupApiKey: undefined, fallbackModel: undefined }, deps);
+              return { ...(await backup.transcribe(audio, mimeType, correlationId)), asrMs: deps.now() - t0 };
+            } catch (b) {
+              // A bad or exhausted backup key must not block the fallback model.
+              deps.log('gemini_backup_key_failed', { correlation_id: correlationId, code: b instanceof TranscriptionError ? b.code : 'UNKNOWN' });
+            }
+          }
           if (!overloaded || !config.fallbackModel || config.fallbackModel === config.model) throw e;
           deps.log('gemini_fallback', { correlation_id: correlationId, from: model, to: config.fallbackModel, status: e.status });
           model = config.fallbackModel;
