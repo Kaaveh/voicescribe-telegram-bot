@@ -31,6 +31,17 @@ pipeline-agnostic:
   with `prompts/normalize-fa.v1.md` → clean. Un-parked only if no Gemini model
   passes AC-002 on the live bot (research.md).
 
+**Speed (2026-12-29, issue #4).** This replaces the retry details below for the
+`generateContent` calls:
+
+- A 429 is not retried; it moves to the next key. A used-up *daily* quota is
+  remembered in KV (`quota/<slot>/<model>`) until the reset time Google gives.
+- Main model: 2 attempts, each 60 s plus half the note's length (3 min at most).
+- If the main model is still working after 1.5 s, the fallback model starts, and
+  its text is shown in the placeholder as a marked draft. The final text
+  replaces it. Drafts pass the same guards and are never stored.
+- If the main model fails, the fallback's text is the final one.
+
 Model fallback: when the primary `GEMINI_MODEL` still returns 503/429 after
 FR-028's retries, the adapter tries `GEMINI_FALLBACK_MODEL` once before
 throwing (research.md §Findings). Both IDs are recorded in the job's

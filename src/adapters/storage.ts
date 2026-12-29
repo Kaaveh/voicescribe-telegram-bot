@@ -6,6 +6,7 @@
 const TTL_SECONDS = 30 * 24 * 60 * 60;
 
 export const audioKey = (fileUniqueId: string) => `audio/${fileUniqueId}.ogg`;
+const quotaKey = (slot: number, model: string) => `quota/${slot}/${model}`;
 const transcriptsKey = (jobId: string) => `transcripts/${jobId}`;
 
 export interface Transcripts {
@@ -34,6 +35,16 @@ export function createStorage(kv: KVNamespace) {
     /** One value holds both texts, so they are persisted together or not at all (FR-023/029). */
     async putTranscripts(jobId: string, t: Transcripts): Promise<void> {
       await kv.put(transcriptsKey(jobId), JSON.stringify(t), { expirationTtl: TTL_SECONDS });
+    },
+
+    // Remembers a used-up daily Gemini quota until it resets (the key expires then).
+    // ponytail: keyed by position, so a replaced API key stays skipped until the reset.
+    async isQuotaUsedUp(slot: number, model: string): Promise<boolean> {
+      return (await kv.get(quotaKey(slot, model))) !== null;
+    },
+
+    async markQuotaUsedUp(slot: number, model: string, seconds: number): Promise<void> {
+      await kv.put(quotaKey(slot, model), '1', { expirationTtl: Math.max(60, Math.ceil(seconds)) }); // 60 s is KV's minimum
     },
 
     async getTranscripts(jobId: string): Promise<Transcripts | null> {
