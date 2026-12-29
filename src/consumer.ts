@@ -6,7 +6,7 @@ import { TranscriptionError, createGemini } from './adapters/gemini';
 import { audioKey, createStorage, type Storage, type Transcripts } from './adapters/storage';
 import { TELEGRAM_FILE_LIMIT, TelegramError, createTelegram, type Telegram } from './adapters/telegram';
 import { formatDelivery, type Delivery } from './core/format';
-import { DOCUMENT_POINTER, failed, fileTooLarge } from './core/messages';
+import { DOCUMENT_POINTER, DRAFT_MARKER, failed, fileTooLarge } from './core/messages';
 import { parseBounds, validate } from './core/validate';
 import type { Env, QueueJob } from './env';
 
@@ -159,12 +159,26 @@ async function ensureTranscripts(
       prompt: transcribePrompt,
       promptVersion: 'transcribe-fa.v2',
     },
+    ctx.storage,
     ctx.deps,
   );
-  const result = await gemini.transcribe(audio.bytes, audio.mimeType, job.id);
+  const result = await gemini.transcribe(audio.bytes, audio.mimeType, job.id, {
+    durationSec: job.duration_sec,
+    onDraft: (draft) => showDraft(ctx, job, draft),
+  });
   const transcripts = { raw: result.raw, clean: result.clean };
   await ctx.storage.putTranscripts(job.id, transcripts);
   return { transcripts, provider: result.provider, asrMs: result.asrMs };
+}
+
+/** Fast text in the placeholder until the final one replaces it. Same guards; when in doubt, no draft. */
+async function showDraft(ctx: Ctx, job: JobRow, draft: Transcripts): Promise<void> {
+  if (job.placeholder_message_id === null || draft.clean.trim() === '') return;
+  const validation = validate(draft.raw, draft.clean, parseBounds(ctx.env.LENGTH_GUARD_MIN, ctx.env.LENGTH_GUARD_MAX));
+  if (!validation.ok) return;
+  const delivery = formatDelivery({ ...draft, validation, numeralStyle: ctx.env.NUMERAL_STYLE, jobId: job.id });
+  if (delivery.kind !== 'text') return;
+  await ctx.tg.editMessageText(job.chat_id, job.placeholder_message_id, `${DRAFT_MARKER}\n\n${delivery.text}`);
 }
 
 /** FR-030–032: edit the placeholder in place, or reply when there is none. */

@@ -1,13 +1,13 @@
 import { createExecutionContext, createMessageBatch, getQueueResult } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createJobs } from '../../src/adapters/db';
 import { audioKey, createStorage } from '../../src/adapters/storage';
 import { handleBatch } from '../../src/consumer';
 import { MESSAGE_LIMIT } from '../../src/core/format';
-import { DOCUMENT_POINTER, PLACEHOLDER, RAW_MARKER } from '../../src/core/messages';
+import { DOCUMENT_POINTER, DRAFT_MARKER, PLACEHOLDER, RAW_MARKER } from '../../src/core/messages';
 import type { Env, QueueJob } from '../../src/env';
-import { createFakes, geminiErr, geminiOut, tgErr } from '../helpers/fakes';
+import { createFakes, geminiErr, geminiOut, geminiQuota, tgErr } from '../helpers/fakes';
 
 const OWNER = Number(env.OWNER_TELEGRAM_USER_ID);
 const jobs = createJobs(env.DB);
@@ -139,7 +139,7 @@ describe('queue consumer', () => {
     expect(f.callsTo('gemini:generate').map((c) => c.url.match(/models\/([^:]+)/)![1])).toEqual([
       'gemini-3.5-flash',
       'gemini-3.5-flash',
-      'gemini-3.5-flash',
+      'gemini-3.5-flash-lite',
       'gemini-3.5-flash-lite',
     ]);
     expect(editedText(f)).toEqual([]); // the user isn't told yet
@@ -153,39 +153,115 @@ describe('queue consumer', () => {
     expect(await jobs.get(id)).toMatchObject({ status: 'failed', error_code: 'GEMINI_UNAVAILABLE' });
   });
 
-  describe('backup API key', () => {
+  describe('speed: keys, quota memory and drafts', () => {
+    const MAIN = 'gemini-3.5-flash';
+    const LITE = 'gemini-3.5-flash-lite';
     const modelsAndKeys = (f: ReturnType<typeof createFakes>) =>
       f.callsTo('gemini:generate').map((c) => [c.url.match(/models\/([^:]+)/)![1], c.apiKey]);
     const withBackup = { ...env, GEMINI_API_KEY_BACKUP: 'backup-key' };
-    const quota = [['gemini-3.5-flash', 'test-gemini-key'], ['gemini-3.5-flash', 'test-gemini-key'], ['gemini-3.5-flash', 'test-gemini-key']];
+    const forget = () => Promise.all([0, 1].flatMap((s) => [MAIN, LITE].map((m) => env.AUDIO.delete(`quota/${s}/${m}`))));
+    beforeEach(forget);
+    afterEach(forget);
 
-    it('out of quota: the main model runs on the backup key, with its own upload', async () => {
+    it('a used-up daily quota moves to the backup key at once, and the next note skips the first key', async () => {
       const f = createFakes();
       const id = await seedJob();
-      for (let i = 0; i < 3; i++) f.respond('gemini:generate', () => geminiErr(429));
+      f.respond('gemini:generate', () => geminiQuota());
       await run(f, id, 1, withBackup);
-      expect(modelsAndKeys(f)).toEqual([...quota, ['gemini-3.5-flash', 'backup-key']]);
+      expect(modelsAndKeys(f)).toEqual([[MAIN, 'test-gemini-key'], [MAIN, 'backup-key']]);
       expect(f.callsTo('gemini:start').map((c) => c.apiKey)).toEqual(['test-gemini-key', 'backup-key']);
       expect(f.callsTo('gemini:delete')).toHaveLength(2);
-      expect(await jobs.get(id)).toMatchObject({ status: 'delivered', asr_provider: 'gemini-single:gemini-3.5-flash' });
+      expect(await jobs.get(id)).toMatchObject({ status: 'delivered', asr_provider: `gemini-single:${MAIN}` });
+      // Forgotten when Google says the quota resets.
+      const { keys } = await env.AUDIO.list({ prefix: 'quota/' });
+      expect(keys.map((k) => k.name)).toEqual([`quota/0/${MAIN}`]);
+      expect(Math.abs(keys[0]!.expiration! - Date.now() / 1000 - 17874)).toBeLessThan(10);
+
+      const next = createFakes();
+      await run(next, await seedJob(), 1, withBackup);
+      expect(modelsAndKeys(next)).toEqual([[MAIN, 'backup-key']]);
+      expect(next.callsTo('gemini:start')).toHaveLength(1);
+    });
+
+    it('both keys used up: straight to the fallback model', async () => {
+      const f = createFakes();
+      f.respond('gemini:generate', () => geminiQuota(), () => geminiQuota());
+      await run(f, await seedJob(), 1, withBackup);
+      const next = createFakes();
+      await run(next, await seedJob(), 1, withBackup);
+      expect(modelsAndKeys(next)).toEqual([[LITE, 'test-gemini-key']]);
+    });
+
+    it('a per-minute 429 is not remembered', async () => {
+      const f = createFakes();
+      f.respond('gemini:generate', () => geminiErr(429));
+      await run(f, await seedJob(), 1, withBackup);
+      expect(modelsAndKeys(f)).toEqual([[MAIN, 'test-gemini-key'], [MAIN, 'backup-key']]);
+      expect((await env.AUDIO.list({ prefix: 'quota/' })).keys).toHaveLength(0);
     });
 
     it('a rejected backup key still leaves the fallback model', async () => {
       const f = createFakes();
       const id = await seedJob();
-      for (let i = 0; i < 3; i++) f.respond('gemini:generate', () => geminiErr(429));
-      f.respond('gemini:generate', () => geminiErr(403));
+      f.respond('gemini:generate', () => geminiErr(429), () => geminiErr(403));
       await run(f, id, 1, withBackup);
-      expect(modelsAndKeys(f)).toEqual([...quota, ['gemini-3.5-flash', 'backup-key'], ['gemini-3.5-flash-lite', 'test-gemini-key']]);
+      expect(modelsAndKeys(f)).toEqual([[MAIN, 'test-gemini-key'], [MAIN, 'backup-key'], [LITE, 'test-gemini-key']]);
       expect((await jobs.get(id))?.status).toBe('delivered');
     });
 
     it('overload (503) is not a quota problem: the backup key is left alone', async () => {
       const f = createFakes();
+      f.respond('gemini:generate', () => geminiErr(503), () => geminiErr(503));
+      await run(f, await seedJob(), 1, withBackup);
+      expect(modelsAndKeys(f).map(([, key]) => key)).not.toContain('backup-key');
+    });
+
+    /** The main model answers only once the draft edit has been sent. */
+    const answerAfterDraft = (f: ReturnType<typeof createFakes>, answer: () => Response) => {
+      f.slowMain();
+      let draftShown!: () => void;
+      const shown = new Promise<void>((r) => (draftShown = r));
+      f.respond('gemini:generate', () => shown.then(answer), () => geminiOut('متن سریع', 'متن سریع.'));
+      f.respond('editMessageText', () => {
+        draftShown();
+        return Response.json({ ok: true, result: true });
+      });
+    };
+
+    it('a slow main model: a marked draft first, then the final text in the same message', async () => {
+      const f = createFakes();
       const id = await seedJob();
-      for (let i = 0; i < 3; i++) f.respond('gemini:generate', () => geminiErr(503));
-      await run(f, id, 1, withBackup);
-      expect(f.callsTo('gemini:generate').map((c) => c.apiKey)).not.toContain('backup-key');
+      answerAfterDraft(f, () => geminiOut('متن دقیق', 'متن دقیق.'));
+      await run(f, id);
+      expect(editedText(f)).toEqual([`${DRAFT_MARKER}\n\nمتن سریع.`, 'متن دقیق.']);
+      expect(await storage.getTranscripts(id)).toEqual({ raw: 'متن دقیق', clean: 'متن دقیق.' }); // the draft is never stored
+      expect((await jobs.get(id))?.asr_provider).toBe(`gemini-single:${MAIN}`);
+    });
+
+    it('the main model fails after a draft: the draft becomes the final text, without a second call', async () => {
+      const f = createFakes();
+      const id = await seedJob();
+      answerAfterDraft(f, () => new Response('{"error":{"code":400}}', { status: 400 }));
+      await run(f, id);
+      expect(editedText(f)).toEqual([`${DRAFT_MARKER}\n\nمتن سریع.`, 'متن سریع.']);
+      expect(f.callsTo('gemini:generate')).toHaveLength(2);
+      expect(await jobs.get(id)).toMatchObject({ status: 'delivered', asr_provider: `gemini-single:${LITE}` });
+    });
+
+    it('a failed draft edit does not stop the final text', async () => {
+      const f = createFakes();
+      const id = await seedJob();
+      f.slowMain();
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      f.respond('gemini:generate', () => held.then(() => geminiOut('متن دقیق', 'متن دقیق.')), () => geminiOut('متن سریع', 'متن سریع.'));
+      f.respond('editMessageText', () => {
+        release();
+        return tgErr(500, 'Internal');
+      });
+      await run(f, id);
+      expect(editedText(f).at(-1)).toBe('متن دقیق.');
+      expect((await jobs.get(id))?.status).toBe('delivered');
     });
   });
 

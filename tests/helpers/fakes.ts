@@ -1,5 +1,6 @@
 // Fake Telegram + Gemini servers behind an injected fetch, plus deterministic deps.
 import type { Deps } from '../../src/adapters/deps';
+import { DRAFT_AFTER_MS } from '../../src/adapters/gemini';
 import type { QueueJob } from '../../src/env';
 
 export interface Call {
@@ -16,12 +17,25 @@ export const tgErr = (status: number, description: string, retryAfter?: number) 
   Response.json({ ok: false, error_code: status, description, parameters: retryAfter ? { retry_after: retryAfter } : undefined }, { status });
 export const geminiOut = (verbatim: string, formatted: string) =>
   Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ verbatim, formatted }) }] }, finishReason: 'STOP' }] });
+/** Google's 429 for a used-up free-tier daily quota. */
+export const geminiQuota = (retryDelay = '17874s') =>
+  Response.json(
+    {
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        details: [{ violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', quotaValue: '20' }] }, { retryDelay }],
+      },
+    },
+    { status: 429 },
+  );
 export const geminiErr = (status: number) => Response.json({ error: { code: status, status: 'UNAVAILABLE' } }, { status });
 
 export function createFakes() {
   const calls: Call[] = [];
   const logs: { event: string; fields: Record<string, unknown> }[] = [];
   let nextMessageId = 500;
+  let mainIsSlow = false;
   const overrides = new Map<string, Responder[]>(); // FIFO per method
 
   const defaults: Record<string, Responder> = {
@@ -70,7 +84,8 @@ export function createFakes() {
 
   const deps: Deps = {
     fetch: fetchFn,
-    sleep: async () => {},
+    // Waits end at once, except the draft timer: it only fires after slowMain().
+    sleep: (ms) => (ms === DRAFT_AFTER_MS && !mainIsSlow ? new Promise(() => {}) : Promise.resolve()),
     now: () => 1_700_000_000_000,
     uuid: () => crypto.randomUUID(), // D1 persists across tests in a file, so IDs must not repeat
     log: (event, fields = {}) => {
@@ -86,6 +101,8 @@ export function createFakes() {
     respond(method: string, ...responders: Responder[]) {
       overrides.set(method, [...(overrides.get(method) ?? []), ...responders]);
     },
+    /** The main model takes longer than DRAFT_AFTER_MS. */
+    slowMain: () => (mainIsSlow = true),
     callsTo: (method: string) => calls.filter((c) => c.method === method),
   };
 }

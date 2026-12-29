@@ -14,6 +14,8 @@ export interface RetryPolicy {
   timeoutMs: number;
   attempts: number;
   baseDelayMs: number;
+  /** False when the caller has something better to do on 429, such as another key. */
+  retry429?: boolean;
 }
 
 /** FR-028 default: explicit timeout, backoff on 5xx/429/network, max 3 attempts. */
@@ -33,9 +35,11 @@ export async function fetchWithRetry(
   for (let i = 0; i < policy.attempts; i++) {
     if (i > 0) await deps.sleep(policy.baseDelayMs * 2 ** (i - 1));
     let res: Response;
+    const timeout = AbortSignal.timeout(policy.timeoutMs);
     try {
-      res = await deps.fetch(url, { ...init, signal: AbortSignal.timeout(policy.timeoutMs) });
+      res = await deps.fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
     } catch (e) {
+      if (init.signal?.aborted) throw new HttpError(0, 'aborted', false);
       last = new HttpError(0, e instanceof Error ? e.message : String(e), true);
       continue;
     }
@@ -43,7 +47,7 @@ export async function fetchWithRetry(
     const body = await res.text();
     const retryable = res.status === 429 || res.status >= 500;
     last = new HttpError(res.status, body, retryable);
-    if (!retryable) throw last;
+    if (!retryable || (res.status === 429 && policy.retry429 === false)) throw last;
   }
   throw last;
 }

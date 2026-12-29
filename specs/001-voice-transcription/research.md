@@ -17,8 +17,10 @@ default to Latin script.
 - **Quota:** the free tier allowed 20 requests per day per project on the main
   model, retries included. On 429, `GEMINI_API_KEY_BACKUP` (optional) is tried
   before the fallback model.
-- **Open:** a lower thinking level to cut latency. Untested, because the model
-  returned 503 on the day.
+- **Drafts:** `gemini-3.5-flash-lite` took 2–5 s on 4 real notes, so it supplies
+  a draft while the main model works (plan.md §2).
+- **Open:** a lower thinking level to cut latency. The only successful run took
+  34 s, so there is no evidence yet that it helps.
 
 ## Decision
 

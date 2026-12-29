@@ -12,6 +12,8 @@ export const VOICE_ONLY = 'فعلاً فقط پیام‌های صوتی پشتی
 
 export const DOCUMENT_POINTER = 'متن کامل به‌صورت فایل پیوست شد ⬇';
 
+export const DRAFT_MARKER = '⏳ پیش‌نویس سریع — متن دقیق‌تر تا لحظاتی دیگر جایگزین می‌شود:';
+
 export const RAW_MARKER = '⚠️ متن خام — قالب‌بندی در بررسی خودکار تأیید نشد:';
 
 export const NO_SPEECH = 'در این پیام صوتی گفتاری تشخیص داده نشد.';

@@ -21,7 +21,7 @@ export class TranscriptionError extends Error {
 
 export interface GeminiConfig {
   apiKey: string;
-  /** Optional second key, tried when `apiKey` is out of quota (429). */
+  /** Optional second key, used while `apiKey` is out of quota (429). */
   backupApiKey?: string;
   model: string;
   fallbackModel?: string;
@@ -38,9 +38,29 @@ export interface TranscriptionResult {
   asrMs: number;
 }
 
-// A successful gemini-3.8-flash probe call once took 173 s (research.md §Findings).
-const GENERATE_POLICY: RetryPolicy = { timeoutMs: 180_000, attempts: 3, baseDelayMs: 2_000 };
-const FALLBACK_POLICY: RetryPolicy = { ...GENERATE_POLICY, attempts: 1 };
+/** Where used-up daily quotas are remembered. Slot 0 is `apiKey`, slot 1 `backupApiKey`. */
+export interface QuotaMemory {
+  isQuotaUsedUp(slot: number, model: string): Promise<boolean>;
+  markQuotaUsedUp(slot: number, model: string, seconds: number): Promise<void>;
+}
+
+export interface TranscribeOptions {
+  durationSec: number;
+  /** Called at most once, with the fallback model's text, while the main model is still working. */
+  onDraft?: (draft: { raw: string; clean: string }) => Promise<void>;
+}
+
+/** Upload plus fallback takes 8–9 s, so starting it here puts a draft on screen at about 10 s. */
+export const DRAFT_AFTER_MS = 1_500;
+
+/** 60 s for short notes, up to 3 min for long ones. A 429 moves to the next key instead of retrying. */
+const mainPolicy = (durationSec: number): RetryPolicy => ({
+  timeoutMs: Math.min(180_000, 60_000 + durationSec * 500),
+  attempts: 2,
+  baseDelayMs: 2_000,
+  retry429: false,
+});
+const FALLBACK_POLICY: RetryPolicy = { timeoutMs: 60_000, attempts: 2, baseDelayMs: 1_000, retry429: false };
 const FILES_POLICY: RetryPolicy = { timeoutMs: 60_000, attempts: 3, baseDelayMs: 1_000 };
 
 interface GeminiFile {
@@ -50,17 +70,25 @@ interface GeminiFile {
   state?: 'STATE_UNSPECIFIED' | 'PROCESSING' | 'ACTIVE' | 'FAILED';
 }
 
-export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 'sleep' | 'now' | 'log'>) {
-  const auth = { 'x-goog-api-key': config.apiKey };
+/** Seconds until a used-up daily quota resets; null for any other 429 (such as per-minute limits). */
+export function dailyQuotaReset(body: string): number | null {
+  if (!/"quotaId":\s*"[^"]*PerDay/.test(body)) return null;
+  const delay = body.match(/"retryDelay":\s*"(\d+(?:\.\d+)?)s"/);
+  return delay ? Number(delay[1]) : null;
+}
 
-  async function upload(audio: ArrayBuffer, mimeType: string, displayName: string): Promise<GeminiFile> {
+export function createGemini(config: GeminiConfig, quota: QuotaMemory, deps: Pick<Deps, 'fetch' | 'sleep' | 'now' | 'log'>) {
+  const keys = [config.apiKey, config.backupApiKey].filter((k): k is string => !!k);
+  const authFor = (slot: number) => ({ 'x-goog-api-key': keys[slot]! });
+
+  async function upload(slot: number, audio: ArrayBuffer, mimeType: string, displayName: string): Promise<GeminiFile> {
     const start = await fetchWithRetry(
       deps,
       `${API}/upload/v1beta/files`,
       {
         method: 'POST',
         headers: {
-          ...auth,
+          ...authFor(slot),
           'content-type': 'application/json',
           'x-goog-upload-protocol': 'resumable',
           'x-goog-upload-command': 'start',
@@ -88,11 +116,11 @@ export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 's
     return file;
   }
 
-  async function waitActive(file: GeminiFile): Promise<GeminiFile> {
+  async function waitActive(slot: number, file: GeminiFile): Promise<GeminiFile> {
     let current = file;
     for (let i = 0; current.state === 'PROCESSING' && i < 30; i++) {
       await deps.sleep(1_000);
-      const res = await fetchWithRetry(deps, `${API}/v1beta/${file.name}`, { headers: auth }, FILES_POLICY);
+      const res = await fetchWithRetry(deps, `${API}/v1beta/${file.name}`, { headers: authFor(slot) }, FILES_POLICY);
       current = (await res.json()) as GeminiFile;
     }
     if (current.state === 'PROCESSING') throw new TranscriptionError('GEMINI_UPLOAD', 'file still processing after 30 s');
@@ -100,11 +128,11 @@ export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 's
     return current;
   }
 
-  async function remove(file: GeminiFile): Promise<void> {
+  async function remove(slot: number, file: GeminiFile): Promise<void> {
     try {
       await deps.fetch(`${API}/v1beta/${file.name}`, {
         method: 'DELETE',
-        headers: auth,
+        headers: authFor(slot),
         signal: AbortSignal.timeout(15_000),
       });
     } catch (e) {
@@ -113,13 +141,14 @@ export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 's
     }
   }
 
-  async function generate(model: string, file: GeminiFile, policy: RetryPolicy) {
+  async function generate(slot: number, model: string, file: GeminiFile, policy: RetryPolicy, signal?: AbortSignal) {
     const res = await fetchWithRetry(
       deps,
       `${API}/v1beta/models/${model}:generateContent`,
       {
         method: 'POST',
-        headers: { ...auth, 'content-type': 'application/json' },
+        signal,
+        headers: { ...authFor(slot), 'content-type': 'application/json' },
         body: JSON.stringify({
           contents: [
             { role: 'user', parts: [{ fileData: { mimeType: file.mimeType, fileUri: file.uri } }, { text: config.prompt }] },
@@ -155,38 +184,96 @@ export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 's
 
   return {
     /**
-     * Retries the primary model per FR-028; if it is still overloaded
-     * (429/5xx), tries the fallback model once (plan.md §2). Out of quota
-     * (429) with a backup key set: the primary model on that key comes first.
+     * The main model on each key in turn, skipping keys whose daily quota is
+     * used up. If it is slow, the fallback model supplies a draft meanwhile; if
+     * it is overloaded or out of quota, the fallback's text is the result.
      */
-    async transcribe(audio: ArrayBuffer, mimeType: string, correlationId: string): Promise<TranscriptionResult> {
+    async transcribe(audio: ArrayBuffer, mimeType: string, correlationId: string, opts: TranscribeOptions): Promise<TranscriptionResult> {
       const t0 = deps.now();
-      let file: GeminiFile | undefined;
-      try {
-        file = await waitActive(await upload(audio, mimeType, `voicescribe-${correlationId}`));
-        let model = config.model;
-        let out;
-        try {
-          out = await generate(model, file, GENERATE_POLICY);
-        } catch (e) {
-          const overloaded = e instanceof HttpError && e.retryable;
-          if (overloaded && e.status === 429 && config.backupApiKey) {
-            deps.log('gemini_backup_key', { correlation_id: correlationId, model });
-            try {
-              // Uploaded files belong to the key's project, so this uploads again.
-              const backup = createGemini({ ...config, apiKey: config.backupApiKey, backupApiKey: undefined, fallbackModel: undefined }, deps);
-              return { ...(await backup.transcribe(audio, mimeType, correlationId)), asrMs: deps.now() - t0 };
-            } catch (b) {
-              // A bad or exhausted backup key must not block the fallback model.
-              deps.log('gemini_backup_key_failed', { correlation_id: correlationId, code: b instanceof TranscriptionError ? b.code : 'UNKNOWN' });
+      // Uploaded files belong to a key's project, so each key needs its own upload.
+      const uploads = new Map<number, Promise<GeminiFile>>();
+      const uploaded = (slot: number) => {
+        let file = uploads.get(slot);
+        if (!file) {
+          file = upload(slot, audio, mimeType, `voicescribe-${correlationId}`).then((f) => waitActive(slot, f));
+          uploads.set(slot, file);
+        }
+        return file;
+      };
+
+      const run = async (model: string, policy: RetryPolicy, signal?: AbortSignal) => {
+        let last = new HttpError(429, 'daily quota used up on every key', true);
+        for (let slot = 0; slot < keys.length; slot++) {
+          if (await quota.isQuotaUsedUp(slot, model)) continue;
+          try {
+            return { ...(await generate(slot, model, await uploaded(slot), policy, signal)), model };
+          } catch (e) {
+            if (!(e instanceof HttpError)) throw e;
+            if (e.status === 429) {
+              last = e;
+              const seconds = dailyQuotaReset(e.body);
+              if (seconds !== null) await quota.markQuotaUsedUp(slot, model, seconds);
+              deps.log('gemini_quota', { correlation_id: correlationId, slot, model, resets_in_s: seconds });
+            } else if (slot > 0 && !e.retryable && !signal?.aborted) {
+              // A bad backup key must not block the fallback model.
+              deps.log('gemini_backup_key_failed', { correlation_id: correlationId, model, status: e.status });
+            } else {
+              throw e; // overload and bad requests are the same on every key
             }
           }
-          if (!overloaded || !config.fallbackModel || config.fallbackModel === config.model) throw e;
-          deps.log('gemini_fallback', { correlation_id: correlationId, from: model, to: config.fallbackModel, status: e.status });
-          model = config.fallbackModel;
-          out = await generate(model, file, FALLBACK_POLICY);
         }
-        return { ...out, provider: `gemini-single:${model}`, promptVersion: config.promptVersion, asrMs: deps.now() - t0 };
+        throw last;
+      };
+
+      const fallbackModel = config.fallbackModel !== config.model ? config.fallbackModel : undefined;
+      const stopFallback = new AbortController();
+      let fallback: ReturnType<typeof run> | undefined;
+      const startFallback = (model: string) =>
+        (fallback ??= run(model, FALLBACK_POLICY, stopFallback.signal).catch((e) => {
+          fallback = undefined; // a failed draft may be tried again as the result
+          throw e;
+        }));
+
+      let mainSettled = false;
+      const main = run(config.model, mainPolicy(opts.durationSec)).finally(() => {
+        mainSettled = true;
+      });
+      const mainEnded = main.then(
+        () => {},
+        () => {},
+      );
+
+      const { onDraft } = opts;
+      const draft = (async () => {
+        if (!fallbackModel || !onDraft) return;
+        await Promise.race([deps.sleep(DRAFT_AFTER_MS), mainEnded]);
+        if (mainSettled) return;
+        const text = await startFallback(fallbackModel);
+        if (mainSettled) return;
+        await onDraft(text);
+        deps.log('draft_sent', { correlation_id: correlationId, model: fallbackModel, ms: deps.now() - t0 });
+      })().catch((e) => {
+        if (!mainSettled) deps.log('draft_failed', { correlation_id: correlationId, error: e instanceof HttpError ? `HTTP ${e.status}` : 'other' });
+      });
+
+      try {
+        let out;
+        try {
+          out = await main;
+        } catch (e) {
+          const overloaded = e instanceof HttpError && e.retryable;
+          // Any other failure is final, unless a draft is already there to deliver.
+          if (!fallbackModel || !(overloaded || fallback)) throw e;
+          deps.log('gemini_fallback', { correlation_id: correlationId, from: config.model, to: fallbackModel, status: e instanceof HttpError ? e.status : null });
+          out = await startFallback(fallbackModel);
+        }
+        return {
+          raw: out.raw,
+          clean: out.clean,
+          provider: `gemini-single:${out.model}`,
+          promptVersion: config.promptVersion,
+          asrMs: deps.now() - t0,
+        };
       } catch (e) {
         if (e instanceof TranscriptionError) throw e;
         if (e instanceof HttpError) {
@@ -194,7 +281,9 @@ export function createGemini(config: GeminiConfig, deps: Pick<Deps, 'fetch' | 's
         }
         throw new TranscriptionError('GEMINI_ERROR', e instanceof Error ? e.message : String(e));
       } finally {
-        if (file) await remove(file);
+        stopFallback.abort();
+        await draft; // a draft edit still in flight must land before the final text
+        await Promise.all([...uploads].map(([slot, file]) => file.then((f) => remove(slot, f), () => {})));
       }
     },
   };
