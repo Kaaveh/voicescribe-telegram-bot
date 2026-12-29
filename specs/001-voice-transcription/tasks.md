@@ -115,7 +115,7 @@ Unit: `tests/unit/core.test.ts` · Producer: `tests/integration/producer.test.ts
 | FR-015 | producer "AC-008 / FR-015" | ✅ |
 | FR-016 | producer "FR-016" | ✅ |
 | FR-020, FR-021 | consumer "AC-001", "AC-008: … resumes", "FR-029", "FR-020: a first run …" | ✅ |
-| FR-022 | Persian pinned in `prompts/transcribe-fa.v1.md` (Gemini has no language parameter) | ✅ (review) |
+| FR-022 | Persian pinned in `prompts/transcribe-fa.v2.md` (Gemini has no language parameter) | ✅ (review) |
 | FR-023 | consumer "AC-001" (raw + clean persisted) | ✅ |
 | FR-024 | consumer "AC-001" (versioned prompt sent) | ✅ |
 | FR-025 | consumer "FR-025"; unit "falls back to marked … raw text" | ✅ |

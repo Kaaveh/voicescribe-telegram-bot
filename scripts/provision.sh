@@ -64,7 +64,7 @@ step "Secrets (values hidden)"
 WEBHOOK_SECRET_TOKEN=$(openssl rand -hex 32)
 WEBHOOK_PATH_SEGMENT=$(openssl rand -hex 24)
 export WEBHOOK_SECRET_TOKEN WEBHOOK_PATH_SEGMENT
-node -e 'const k=["TELEGRAM_BOT_TOKEN","OWNER_TELEGRAM_USER_ID","GEMINI_API_KEY","WEBHOOK_SECRET_TOKEN","WEBHOOK_PATH_SEGMENT"];process.stdout.write(JSON.stringify(Object.fromEntries(k.map(n=>[n,process.env[n].trim()]))))' \
+node -e 'const k=["TELEGRAM_BOT_TOKEN","OWNER_TELEGRAM_USER_ID","GEMINI_API_KEY","GEMINI_API_KEY_BACKUP","WEBHOOK_SECRET_TOKEN","WEBHOOK_PATH_SEGMENT"].filter(n=>process.env[n]);process.stdout.write(JSON.stringify(Object.fromEntries(k.map(n=>[n,process.env[n].trim()]))))' \
   | "${W[@]}" secret bulk
 
 step "Telegram webhook"

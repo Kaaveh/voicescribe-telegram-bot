@@ -1,5 +1,5 @@
 // Queue consumer (plan.md §4): stage-resumable download → transcribe → validate → deliver.
-import transcribePrompt from '../prompts/transcribe-fa.v1.md';
+import transcribePrompt from '../prompts/transcribe-fa.v2.md';
 import type { Deps } from './adapters/deps';
 import { createJobs, type JobRow, type Jobs } from './adapters/db';
 import { TranscriptionError, createGemini } from './adapters/gemini';
@@ -153,10 +153,11 @@ async function ensureTranscripts(
   const gemini = createGemini(
     {
       apiKey: ctx.env.GEMINI_API_KEY,
+      backupApiKey: ctx.env.GEMINI_API_KEY_BACKUP,
       model: ctx.env.GEMINI_MODEL,
       fallbackModel: ctx.env.GEMINI_FALLBACK_MODEL,
       prompt: transcribePrompt,
-      promptVersion: 'transcribe-fa.v1',
+      promptVersion: 'transcribe-fa.v2',
     },
     ctx.deps,
   );

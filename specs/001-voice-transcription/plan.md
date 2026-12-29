@@ -24,7 +24,7 @@ returning `{ raw, clean }` so guards (FR-026/027) and persistence (FR-023) are
 pipeline-agnostic:
 
 - **Single-stage (v1):** one Gemini call with audio + versioned prompt
-  `prompts/transcribe-fa.v1.md`, returning structured JSON
+  `prompts/transcribe-fa.v2.md`, returning structured JSON
   `{ verbatim, formatted }`. `verbatim` is persisted as raw, `formatted` as
   clean — the length guard still has a real baseline.
 - **Two-stage (parked):** Scribe (`language_code: fa`) → raw; Gemini Flash
@@ -107,7 +107,7 @@ changes the route.
 | `NUMERAL_STYLE` | var | `persian` (PRD §13 decision 2) |
 | `LENGTH_GUARD_MIN` / `MAX` | var | `0.6` / `1.4`, tuned after AC-000 (FR-026) |
 | `GEMINI_MODEL` / `GEMINI_FALLBACK_MODEL` | var | exact model IDs, `gemini-3.5-flash` / `gemini-3.5-flash-lite` (research.md §Findings); never an alias such as `gemini-flash-latest` |
-| `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `WEBHOOK_SECRET_TOKEN`, `WEBHOOK_PATH_SEGMENT` | secret | `wrangler secret put` |
+| `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `GEMINI_API_KEY_BACKUP` (optional), `WEBHOOK_SECRET_TOKEN`, `WEBHOOK_PATH_SEGMENT` | secret | `wrangler secret put` |
 | Bindings | — | queue producer+consumer `voicescribe-jobs` (DLQ `voicescribe-dlq`), KV `AUDIO`, D1 `DB` |
 
 ## 7. Verify against live docs (Phase 2, T020)
